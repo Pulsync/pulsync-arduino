@@ -5,12 +5,18 @@
  * Auto-triggered when no WiFi profiles connect.
  * Can also be triggered manually via GPIO button.
  *
+ * SoftAP is need-based and shared:
+ *   - Portal need (config UI on port 80) has priority for AP identity.
+ *   - User need via pulsync_ap_enable() holds the same AP for sketch HTTP
+ *     on another port (not 80).
+ *   - AP stays up while either need is held; STA-only when neither needs it.
+ *
  * Flow:
  *   1. WiFi module calls portal_needed callback
- *   2. Portal starts AP (SSID: "Pulsync-XXXX", open)
+ *   2. Portal starts AP (SSID: "Pulsync-XXXX", open) + httpd:80
  *   3. User connects and gets redirected to captive portal form
  *   4. User enters SSID + password, submits
- *   5. Portal saves credentials, stops AP, triggers WiFi reconnect
+ *   5. Portal stops httpd/DNS; AP drops only if the sketch is not holding it
  */
 
 #pragma once
@@ -163,6 +169,34 @@ void pulsync_portal_set_name(const char *suffix);
  * Valid after pulsync_portal_init().
  */
 const char *pulsync_portal_get_ssid(void);
+
+/**
+ * Hold SoftAP for the sketch (user need). Same radio as the config portal.
+ *
+ * While the portal is active, this only registers the need — portal SSID/DNS
+ * stay in control. When the portal later stops, the sketch SSID/password are
+ * re-applied so the AP stays up for the user's HTTP server.
+ *
+ * @param ssid      AP SSID (required, non-empty)
+ * @param password  WPA2 password, or NULL/empty for an open AP
+ * @return true if the user need is held (AP up, or portal already holding it)
+ */
+bool pulsync_ap_enable(const char *ssid, const char *password);
+
+/**
+ * Release the sketch SoftAP need. If the config portal is still open, the AP
+ * stays up. Otherwise the radio returns to STA-only.
+ */
+void pulsync_ap_disable(void);
+
+/** True while portal and/or sketch SoftAP need is held. */
+bool pulsync_ap_is_enabled(void);
+
+/**
+ * SoftAP IPv4 string (typically "192.168.4.1"). Valid after enable or portal
+ * start; empty string if the AP netif is not up.
+ */
+const char *pulsync_ap_get_ip(void);
 
 #ifdef __cplusplus
 }

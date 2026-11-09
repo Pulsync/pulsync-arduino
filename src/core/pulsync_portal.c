@@ -334,9 +334,17 @@ static pulsync_wifi_cred_t s_wifi_list[PULSYNC_WIFI_MAX_CREDS];
 static int s_wifi_list_count = 0;
 static httpd_handle_t s_server = NULL;
 static esp_netif_t *s_ap_netif = NULL;
-static char s_ap_ssid[32] = {0};
+static char s_ap_ssid[32] = {0};          /* portal SSID: Pulsync-XXXX */
 static int s_dns_socket = -1;
 static TaskHandle_t s_dns_task = NULL;
+
+/* SoftAP need tracking — portal (port 80 UI) wins identity while active;
+ * sketch enableAP holds the same AP for a user server on another port. */
+static bool s_portal_need = false;
+static bool s_user_need = false;
+static char s_user_ssid[33] = {0};
+static char s_user_pass[65] = {0};
+static char s_ap_ip_buf[16] = "192.168.4.1";
 
 /* ---------- Config-menu password gate ----------
  * s_gate_hash holds the SHA-256 hex of the config password (server-issued).
@@ -927,10 +935,89 @@ static void dns_hijack_task(void *param) {
     vTaskDelete(NULL);
 }
 
+/* ---------- SoftAP apply (shared by portal + sketch enableAP) ---------- */
+
+static bool ap_ensure_netif_and_driver(void) {
+    if (!s_ap_netif) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+    }
+    if (!s_ap_netif) {
+        ESP_LOGE(TAG, "AP netif create failed");
+        return false;
+    }
+
+    /* Driver must be running before mode/config take effect. ESP_ERR_WIFI_NOT_STOPPED
+     * means it was already running. */
+    esp_err_t serr = esp_wifi_start();
+    if (serr != ESP_OK && serr != ESP_ERR_WIFI_NOT_STOPPED) {
+        ESP_LOGW(TAG, "esp_wifi_start before AP config: %s", esp_err_to_name(serr));
+    }
+    return true;
+}
+
+/**
+ * Bring SoftAP up with the given identity. NULL/empty password → open AP.
+ * Portal always passes the Pulsync-XXXX SSID; sketch passes its own.
+ */
+static bool ap_apply_on(const char *ssid, const char *password) {
+    if (!ssid || !ssid[0]) return false;
+    if (!ap_ensure_netif_and_driver()) return false;
+
+    esp_err_t merr = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (merr != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_mode(APSTA) failed: %s", esp_err_to_name(merr));
+        return false;
+    }
+
+    wifi_config_t ap_config = {0};
+    strncpy((char *)ap_config.ap.ssid, ssid, sizeof(ap_config.ap.ssid) - 1);
+    ap_config.ap.ssid_len = strlen((char *)ap_config.ap.ssid);
+    ap_config.ap.channel = PULSYNC_PORTAL_AP_CHANNEL;
+    ap_config.ap.max_connection = PULSYNC_PORTAL_AP_MAX_CONN;
+
+    bool open = !password || !password[0];
+    if (open) {
+        ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    } else {
+        strncpy((char *)ap_config.ap.password, password, sizeof(ap_config.ap.password) - 1);
+        ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    }
+
+    esp_err_t cerr = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    if (cerr != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_config(AP) failed: %s", esp_err_to_name(cerr));
+        return false;
+    }
+
+    ESP_LOGI(TAG, "AP configured: SSID='%s' (%s, ch %d)",
+             ssid, open ? "open" : "wpa2", PULSYNC_PORTAL_AP_CHANNEL);
+    return true;
+}
+
+/** STA-only when neither portal nor sketch needs SoftAP. */
+static void ap_apply_off(void) {
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    ESP_LOGI(TAG, "AP off (STA only)");
+}
+
+static void ap_refresh_ip_buf(void) {
+    strncpy(s_ap_ip_buf, "192.168.4.1", sizeof(s_ap_ip_buf) - 1);
+    s_ap_ip_buf[sizeof(s_ap_ip_buf) - 1] = '\0';
+    if (!s_ap_netif) return;
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(s_ap_netif, &info) == ESP_OK && info.ip.addr != 0) {
+        esp_ip4addr_ntoa(&info.ip, s_ap_ip_buf, sizeof(s_ap_ip_buf));
+    }
+}
+
 /* ---------- Public API ---------- */
 
 void pulsync_portal_init(void) {
     s_state = PULSYNC_PORTAL_STOPPED;
+    s_portal_need = false;
+    s_user_need = false;
+    s_user_ssid[0] = '\0';
+    s_user_pass[0] = '\0';
 
     /* Generate default AP SSID from MAC */
     uint8_t mac[6];
@@ -945,62 +1032,19 @@ bool pulsync_portal_start(void) {
     if (s_state == PULSYNC_PORTAL_RUNNING) return true;
 
     s_state = PULSYNC_PORTAL_STARTING;
+    s_portal_need = true;
     /* Fresh session each time the portal opens — a prior unlock never carries
      * over to a new config session. */
     s_session_token[0] = '\0';
     ESP_LOGI(TAG, "Starting captive portal...");
 
-    /* Create AP netif if needed */
-    if (!s_ap_netif) {
-        s_ap_netif = esp_netif_create_default_wifi_ap();
-    }
-    if (!s_ap_netif) {
-        ESP_LOGE(TAG, "AP netif create failed — cannot start portal");
+    /* Portal owns AP identity while active (even if sketch already held AP). */
+    if (!ap_apply_on(s_ap_ssid, NULL)) {
+        s_portal_need = false;
         s_state = PULSYNC_PORTAL_STOPPED;
+        if (!s_user_need) ap_apply_off();
         return false;
     }
-
-    /* The WiFi driver must be running before mode/config take effect. When the
-     * portal is opened via the config button, WiFi is already started (STA is
-     * connected), so this is a no-op — but if we're called before the STA path
-     * ever started the driver, an unstarted driver silently drops the AP config
-     * and no beacon is broadcast. Start it defensively; ESP_ERR_WIFI_NOT_STOPPED
-     * just means it was already running. */
-    esp_err_t serr = esp_wifi_start();
-    if (serr != ESP_OK && serr != ESP_ERR_WIFI_NOT_STOPPED) {
-        ESP_LOGW(TAG, "esp_wifi_start before AP config: %s", esp_err_to_name(serr));
-    }
-
-    /* Switch to APSTA mode (keep STA for background reconnect attempts). Check
-     * the result — a failed mode switch is a common reason the AP never appears
-     * yet everything else looks fine (httpd starts, no beacon is broadcast). */
-    esp_err_t merr = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (merr != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_set_mode(APSTA) failed: %s", esp_err_to_name(merr));
-        s_state = PULSYNC_PORTAL_STOPPED;
-        return false;
-    }
-
-    /* Configure AP */
-    wifi_config_t ap_config = {0};
-    strncpy((char *)ap_config.ap.ssid, s_ap_ssid, sizeof(ap_config.ap.ssid) - 1);
-    ap_config.ap.ssid_len = strlen(s_ap_ssid);
-    ap_config.ap.channel = PULSYNC_PORTAL_AP_CHANNEL;
-    ap_config.ap.authmode = WIFI_AUTH_OPEN;
-    ap_config.ap.max_connection = PULSYNC_PORTAL_AP_MAX_CONN;
-    /* An open AP MUST advertise 0 as the beacon's auth requirement. Some IDF
-     * versions require ssid_len set explicitly (done above) or they treat the
-     * SSID as hidden. */
-
-    esp_err_t cerr = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
-    if (cerr != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_set_config(AP) failed: %s — AP will not broadcast",
-                 esp_err_to_name(cerr));
-        s_state = PULSYNC_PORTAL_STOPPED;
-        return false;
-    }
-    ESP_LOGI(TAG, "AP configured: SSID='%s' (open, ch %d)",
-             s_ap_ssid, PULSYNC_PORTAL_AP_CHANNEL);
 
     /* Start HTTP server. Defensively tear down any lingering instance first —
      * if a previous portal session left the httpd handle (and its listening
@@ -1032,7 +1076,13 @@ bool pulsync_portal_start(void) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP server start failed after retries: %s", esp_err_to_name(err));
         s_server = NULL;
+        s_portal_need = false;
         s_state = PULSYNC_PORTAL_STOPPED;
+        if (s_user_need) {
+            ap_apply_on(s_user_ssid, s_user_pass);
+        } else {
+            ap_apply_off();
+        }
         return false;
     }
 
@@ -1136,6 +1186,7 @@ void pulsync_portal_stop(void) {
     ESP_LOGI(TAG, "Stopping captive portal");
 
     s_state = PULSYNC_PORTAL_STOPPED;
+    s_portal_need = false;
     s_session_token[0] = '\0';  /* invalidate any active config session */
 
     /* Stop HTTP server */
@@ -1156,10 +1207,81 @@ void pulsync_portal_stop(void) {
         ESP_LOGW(TAG, "DNS task did not exit in time");
     }
 
-    /* Switch back to STA only mode */
-    esp_wifi_set_mode(WIFI_MODE_STA);
+    /* Keep SoftAP if the sketch still holds it; otherwise STA-only. */
+    if (s_user_need) {
+        if (!ap_apply_on(s_user_ssid, s_user_pass)) {
+            ESP_LOGW(TAG, "Failed to restore sketch AP after portal stop");
+            s_user_need = false;
+            ap_apply_off();
+        }
+    } else {
+        ap_apply_off();
+    }
 
     ESP_LOGI(TAG, "Captive portal stopped");
+}
+
+bool pulsync_ap_enable(const char *ssid, const char *password) {
+    if (!ssid || !ssid[0]) {
+        ESP_LOGE(TAG, "enableAP: SSID required");
+        return false;
+    }
+    /* WPA2-PSK requires 8–63 chars; empty/NULL stays open. */
+    if (password && password[0] && strlen(password) < 8) {
+        ESP_LOGE(TAG, "enableAP: password must be empty (open) or at least 8 characters");
+        return false;
+    }
+
+    strncpy(s_user_ssid, ssid, sizeof(s_user_ssid) - 1);
+    s_user_ssid[sizeof(s_user_ssid) - 1] = '\0';
+    if (password && password[0]) {
+        strncpy(s_user_pass, password, sizeof(s_user_pass) - 1);
+        s_user_pass[sizeof(s_user_pass) - 1] = '\0';
+    } else {
+        s_user_pass[0] = '\0';
+    }
+    s_user_need = true;
+
+    /* Portal owns identity while active — only register the sketch need. */
+    if (s_state == PULSYNC_PORTAL_RUNNING || s_state == PULSYNC_PORTAL_STARTING) {
+        ESP_LOGI(TAG, "enableAP: portal active — holding need, SSID deferred");
+        return true;
+    }
+
+    if (!ap_apply_on(s_user_ssid, s_user_pass)) {
+        s_user_need = false;
+        return false;
+    }
+    return true;
+}
+
+void pulsync_ap_disable(void) {
+    if (!s_user_need) return;
+    s_user_need = false;
+    s_user_ssid[0] = '\0';
+    s_user_pass[0] = '\0';
+
+    /* Portal still needs the AP — leave it alone. */
+    if (s_portal_need || s_state == PULSYNC_PORTAL_RUNNING ||
+        s_state == PULSYNC_PORTAL_STARTING) {
+        ESP_LOGI(TAG, "disableAP: portal still needs AP");
+        return;
+    }
+
+    ap_apply_off();
+}
+
+bool pulsync_ap_is_enabled(void) {
+    return s_portal_need || s_user_need;
+}
+
+const char *pulsync_ap_get_ip(void) {
+    if (!pulsync_ap_is_enabled()) {
+        s_ap_ip_buf[0] = '\0';
+        return s_ap_ip_buf;
+    }
+    ap_refresh_ip_buf();
+    return s_ap_ip_buf;
 }
 
 pulsync_portal_state_t pulsync_portal_get_state(void) {

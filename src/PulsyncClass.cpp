@@ -998,6 +998,22 @@ void PulsyncClass::setResetPin(int pin) {
     pinMode(pin, INPUT_PULLUP);
 }
 
+bool PulsyncClass::enableAP(const char *ssid, const char *password) {
+    return pulsync_ap_enable(ssid, password);
+}
+
+void PulsyncClass::disableAP() {
+    pulsync_ap_disable();
+}
+
+bool PulsyncClass::isAPEnabled() {
+    return pulsync_ap_is_enabled();
+}
+
+const char *PulsyncClass::getAPIP() {
+    return pulsync_ap_get_ip();
+}
+
 /* ---------- Status ---------- */
 
 bool PulsyncClass::isConnected() {

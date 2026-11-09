@@ -202,11 +202,28 @@ public:
     void setHeartbeatInterval(uint32_t interval_ms);
 
     /**
-     * Set the factory reset GPIO pin.
-     * Hold for 5 seconds to erase NVS and restart captive portal.
+     * Set the config-portal GPIO pin.
+     * Hold ~3 seconds to open the captive portal (does not erase NVS).
      * Default: GPIO0 (BOOT button on most ESP32 dev boards).
      */
     void setResetPin(int pin);
+
+    /**
+     * Hold SoftAP for a sketch HTTP server on a port other than 80.
+     * Same radio as the config portal (portal wins SSID while it is open).
+     * NULL/empty password → open AP. AP stays up until disableAP(), unless
+     * the portal still needs it.
+     */
+    bool enableAP(const char *ssid, const char *password = nullptr);
+
+    /** Release the sketch SoftAP need (AP drops only if the portal is not open). */
+    void disableAP();
+
+    /** True while portal and/or sketch SoftAP need is held. */
+    bool isAPEnabled();
+
+    /** SoftAP IPv4 (typically "192.168.4.1"), or "" if AP is off. */
+    const char *getAPIP();
 
     /* ===== Status ===== */
 
@@ -219,7 +236,7 @@ public:
     /** Get current transport type name ("mqtt" when connected, "none" otherwise). */
     const char *getTransportName();
 
-    /** Get device IP address. */
+    /** Get STA device IP address. */
     const char *getIP();
 
     /**
