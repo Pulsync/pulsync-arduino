@@ -1,7 +1,7 @@
 /**
  * PulsyncClass — C++ wrapper implementation
  *
- * Wraps the C core modules into a singleton class with Arduino-friendly API.
+ * Wraps the C core modules into a singleton class (IDF-native; works on Arduino-ESP32 too).
  * Bridges std::function callbacks to C function pointers via static trampolines.
  */
 
@@ -9,6 +9,27 @@
 #include <cstring>
 #include <cstdio>
 #include "esp_system.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "pulsync";
+
+static void pulsync_delay_ms(uint32_t ms) {
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+static void pulsync_gpio_input_pullup(int pin) {
+    if (pin < 0) return;
+    gpio_config_t io = {};
+    io.pin_bit_mask = (1ULL << pin);
+    io.mode = GPIO_MODE_INPUT;
+    io.pull_up_en = GPIO_PULLUP_ENABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io);
+}
 
 /* ---------- Global instance ---------- */
 
@@ -51,10 +72,10 @@ static void portal_creds_trampoline(const char *ssid, const char *password,
 }
 
 static void factory_reset_trampoline(void) {
-    Serial.println("[PULSYNC] Factory reset from config portal — erasing NVS");
+    ESP_LOGI(TAG, "[PULSYNC] Factory reset from config portal — erasing NVS");
     pulsync_nvs_erase_all();
-    delay(500);
-    ESP.restart();
+    pulsync_delay_ms(500);
+    esp_restart();
 }
 
 static void portal_needed_trampoline(void) {
@@ -106,9 +127,9 @@ static void portal_repair_trampoline(const char *pairing_code) {
 
 /* Config menu: Exit pressed — portal already stopped, reconnect now. */
 static void portal_exit_trampoline(void) {
-    Serial.println("[PULSYNC] Config portal exit — reconnecting WiFi");
+    ESP_LOGI(TAG, "[PULSYNC] Config portal exit — reconnecting WiFi");
     pulsync_wifi_disconnect();
-    delay(300);
+    pulsync_delay_ms(300);
     pulsync_wifi_start();
 }
 
@@ -122,12 +143,26 @@ void PulsyncClass::_schedTrampoline(void *arg) {
 /* ---------- Constructor ---------- */
 
 PulsyncClass::PulsyncClass()
-    : _begun(false), _wifi_count(0), _server_explicit(false), _payload_active(false),
-      _payload_len(0), _cmd_handler_count(0), _reset_pin(0), _reset_press_start(0),
-      _hb_started(false), _token_ok(false), _reauth(false), _reauth_wait(false),
-      _reauth_at(0), _https_hb_at(0), _reboot_at(0), _unauth_pending(false), _server_mode(AUTO),
-      _disc_state(DISC_TRY_LOCAL), _disc_next_attempt(0),
-      _disc_no_server_logged(false) {
+    : _begun(false),
+      _wifi_count(0),
+      _server_explicit(false),
+      _server_mode(AUTO),
+      _payload_active(false),
+      _payload_len(0),
+      _reset_pin(0),
+      _reset_press_start(0),
+      _hb_started(false),
+      _token_ok(false),
+      _reauth(false),
+      _reauth_wait(false),
+      _reauth_at(0),
+      _https_hb_at(0),
+      _reboot_at(0),
+      _unauth_pending(false),
+      _disc_state(DISC_TRY_LOCAL),
+      _disc_next_attempt(0),
+      _disc_no_server_logged(false),
+      _cmd_handler_count(0) {
     memset(_server, 0, sizeof(_server));
     /* Hosted HTTP host. Device paths are "/api/device/..." so this yields
      * e.g. https://pulsync.dev/api/device/enroll. */
@@ -205,11 +240,11 @@ bool PulsyncClass::_initModules() {
     /* Report the effective firmware version up front. It's already resolved
      * (runtime override via setVersion() > PULSYNC_FW_VERSION > "0.0.0"). */
     const char *fw = pulsync_version_get();
-    Serial.printf("[PULSYNC] firmware version: %s\n", fw);
+    ESP_LOGI(TAG, "[PULSYNC] firmware version: %s", fw);
     if (strcmp(fw, "0.0.0") == 0) {
-        Serial.println("[PULSYNC] WARNING: no firmware version set. OTA update "
-                       "comparisons will not work. Set -D PULSYNC_FW_VERSION or "
-                       "call Pulsync.setVersion(\"x.y.z\") before begin().");
+        ESP_LOGW(TAG, "[PULSYNC] WARNING: no firmware version set. OTA update "
+                      "comparisons will not work. Set -D PULSYNC_FW_VERSION or "
+                      "call Pulsync.setVersion(\"x.y.z\") before begin().");
     }
 
     /* 1. Scheduler */
@@ -217,7 +252,7 @@ bool PulsyncClass::_initModules() {
 
     /* 2. NVS */
     if (!pulsync_nvs_init()) {
-        Serial.println("[Pulsync] ERROR: NVS init failed");
+        ESP_LOGE(TAG, "[Pulsync] ERROR: NVS init failed");
         return false;
     }
 
@@ -236,18 +271,18 @@ bool PulsyncClass::_initModules() {
         }
         pulsync_wifi_store_commit_seed();
         pulsync_wifi_store_load();  /* reload the just-seeded list */
-        Serial.printf("[WIFI] Seeded %d hardcoded network(s) into NVS\n", _wifi_count);
+        ESP_LOGI(TAG, "[WIFI] Seeded %d hardcoded network(s) into NVS", _wifi_count);
     } else if (_wifi_count > 0) {
-        Serial.println("[WIFI] NVS already provisioned — ignoring hardcoded setWiFi()");
+        ESP_LOGI(TAG, "[WIFI] NVS already provisioned — ignoring hardcoded setWiFi()");
     }
     pulsync_wifi_store_apply();
     {
         int n = pulsync_wifi_store_count();
-        Serial.printf("[WIFI] %d saved network(s):\n", n);
+        ESP_LOGI(TAG, "[WIFI] %d saved network(s):", n);
         for (int i = 0; i < n; i++) {
             pulsync_wifi_cred_t c;
             if (pulsync_wifi_store_get(i, &c)) {
-                Serial.printf("       %d. %s\n", i, c.ssid);
+                ESP_LOGI(TAG, "       %d. %s", i, c.ssid);
             }
         }
     }
@@ -272,7 +307,7 @@ bool PulsyncClass::_initModules() {
     if (_pairing_code[0] == '\0') {
         pulsync_nvs_get_str("pair_code", _pairing_code, sizeof(_pairing_code));
         if (_pairing_code[0] != '\0') {
-            Serial.printf("[PULSYNC] Pairing code loaded from NVS: %s\n", _pairing_code);
+            ESP_LOGI(TAG, "[PULSYNC] Pairing code loaded from NVS: %s", _pairing_code);
         }
     }
     /* Resolve the server target by precedence:
@@ -284,24 +319,24 @@ bool PulsyncClass::_initModules() {
     bool server_provisioned = false;
     if (_server_explicit) {
         server_provisioned = true;
-        Serial.printf("[PULSYNC] Server set explicitly: %s\n", _server);
+        ESP_LOGI(TAG, "[PULSYNC] Server set explicitly: %s", _server);
     } else if (_server_mode == LOCAL) {
         strncpy(_server, PULSYNC_LOCAL_SERVER, sizeof(_server) - 1);
         _server[sizeof(_server) - 1] = '\0';
         server_provisioned = true;
-        Serial.println("[PULSYNC] Server mode: LOCAL (" PULSYNC_LOCAL_SERVER ")");
+        ESP_LOGI(TAG, "[PULSYNC] Server mode: LOCAL (" PULSYNC_LOCAL_SERVER ")");
     } else if (_server_mode == CLOUD) {
         strncpy(_server, PULSYNC_CLOUD_SERVER, sizeof(_server) - 1);
         _server[sizeof(_server) - 1] = '\0';
         server_provisioned = true;
-        Serial.println("[PULSYNC] Server mode: CLOUD (" PULSYNC_CLOUD_SERVER ")");
+        ESP_LOGI(TAG, "[PULSYNC] Server mode: CLOUD (" PULSYNC_CLOUD_SERVER ")");
     } else {
         char saved_server[128] = {0};
         if (pulsync_nvs_get_str(PULSYNC_NVS_KEY_SERVER, saved_server, sizeof(saved_server))) {
             if (saved_server[0] != '\0') {
                 strncpy(_server, saved_server, sizeof(_server) - 1);
                 server_provisioned = true;
-                Serial.printf("[PULSYNC] Server loaded from NVS: %s\n", _server);
+                ESP_LOGI(TAG, "[PULSYNC] Server loaded from NVS: %s", _server);
             }
         }
     }
@@ -311,7 +346,7 @@ bool PulsyncClass::_initModules() {
     bool _already_enrolled = pulsync_enroll_check();
     if (_already_enrolled) {
         pulsync_enroll_get_token(_loaded_token, sizeof(_loaded_token));
-        Serial.printf("[PULSYNC] Token loaded from NVS\n");
+        ESP_LOGI(TAG, "[PULSYNC] Token loaded from NVS");
     }
 
     /* 8. Transport — MQTT primary, HTTP for enrollment/OTA */
@@ -347,7 +382,7 @@ bool PulsyncClass::_initModules() {
         if (pulsync_nvs_get_str(PULSYNC_NVS_KEY_MQTT_URL, saved_mqtt, sizeof(saved_mqtt)) &&
             saved_mqtt[0] != '\0') {
             pulsync_transport_set_mqtt_url(saved_mqtt);
-            Serial.printf("[PULSYNC] MQTT endpoint from NVS: %s\n", saved_mqtt);
+            ESP_LOGI(TAG, "[PULSYNC] MQTT endpoint from NVS: %s", saved_mqtt);
         }
     }
 
@@ -359,22 +394,22 @@ bool PulsyncClass::_initModules() {
      *  - Fresh device → discover local → cloud. */
     if (server_provisioned) {
         _disc_state = DISC_OVERRIDE;
-        Serial.println("[PULSYNC] Server fixed — auto-discovery disabled");
+        ESP_LOGI(TAG, "[PULSYNC] Server fixed — auto-discovery disabled");
     } else if (_already_enrolled) {
         char token_srv[128] = {0};
         if (pulsync_nvs_get_str(PULSYNC_NVS_KEY_TOKEN_SRV, token_srv, sizeof(token_srv)) &&
             token_srv[0] != '\0') {
             _applyServerCandidate(token_srv);
-            Serial.printf("[PULSYNC] Enrolled with '%s' — using it (discovery skipped)\n", token_srv);
+            ESP_LOGI(TAG, "[PULSYNC] Enrolled with '%s' — using it (discovery skipped)", token_srv);
         } else {
             /* Enrolled but we don't know which server (older token). Default to
              * the current _server and carry on. */
-            Serial.println("[PULSYNC] Enrolled (server unknown) — using current target");
+            ESP_LOGI(TAG, "[PULSYNC] Enrolled (server unknown) — using current target");
         }
         _disc_state = DISC_RESOLVED;
     } else {
         _disc_state = DISC_TRY_LOCAL;
-        Serial.println("[PULSYNC] No server set — will discover (local → cloud)");
+        ESP_LOGI(TAG, "[PULSYNC] No server set — will discover (local → cloud)");
     }
 
     /* 9. Heartbeat */
@@ -386,7 +421,7 @@ bool PulsyncClass::_initModules() {
 
     /* 13. Configure reset button (GPIO0 / BOOT by default) */
     if (_reset_pin >= 0) {
-        pinMode(_reset_pin, INPUT_PULLUP);
+        pulsync_gpio_input_pullup(_reset_pin);
     }
 
     /* 11. Transport + heartbeat started from loop() after enrollment */
@@ -406,7 +441,7 @@ void PulsyncClass::recoverEnrollment(void) {
                     st == PULSYNC_ENROLL_NEEDED)) {
         return;
     }
-    Serial.println("[PULSYNC] Token rejected — clearing enrollment and pairing again");
+    ESP_LOGI(TAG, "[PULSYNC] Token rejected — clearing enrollment and pairing again");
     _reauth = true;
     _reauth_wait = false;
     _token_ok = false;
@@ -420,7 +455,7 @@ void PulsyncClass::recoverEnrollment(void) {
 
 void PulsyncClass::loop() {
     /* Reboot was requested from the MQTT task. Restart here, off that task. */
-    if (_reboot_at != 0 && (int32_t)(millis() - _reboot_at) >= 0) {
+    if (_reboot_at != 0 && (int32_t)(pulsync_millis() - _reboot_at) >= 0) {
         esp_restart();
     }
 
@@ -452,9 +487,9 @@ void PulsyncClass::loop() {
             if (_reauth && st == PULSYNC_ENROLL_FAILED) {
                 if (!_reauth_wait) {
                     _reauth_wait = true;
-                    _reauth_at = millis() + 60000;
-                    Serial.println("[PULSYNC] Enroll failed — retrying in 60s");
-                } else if ((int32_t)(millis() - _reauth_at) >= 0) {
+                    _reauth_at = pulsync_millis() + 60000;
+                    ESP_LOGI(TAG, "[PULSYNC] Enroll failed — retrying in 60s");
+                } else if ((int32_t)(pulsync_millis() - _reauth_at) >= 0) {
                     _reauth_wait = false;
                     pulsync_enroll_reset();
                     pulsync_enroll_start();
@@ -463,7 +498,7 @@ void PulsyncClass::loop() {
                        st != PULSYNC_ENROLL_IN_PROGRESS &&
                        st != PULSYNC_ENROLL_FAILED) {
                 if (!pulsync_enroll_check()) {
-                    Serial.println("[PULSYNC] Enrolling via HTTP...");
+                    ESP_LOGI(TAG, "[PULSYNC] Enrolling via HTTP...");
                     pulsync_enroll_start();
                 }
             }
@@ -478,12 +513,12 @@ void PulsyncClass::loop() {
             /* Confirm the saved token with one HTTPS heartbeat before MQTT.
              * 401 clears it. Any other failure keeps the token and retries. */
             if (st == PULSYNC_ENROLL_DONE && !_token_ok &&
-                (int32_t)(millis() - _https_hb_at) >= 0) {
+                (int32_t)(pulsync_millis() - _https_hb_at) >= 0) {
                 int status = pulsync_heartbeat_https_probe();
                 if (status >= 200 && status < 300) {
                     _token_ok = true;
                 } else if (status != 401) {
-                    _https_hb_at = millis() + 5000;
+                    _https_hb_at = pulsync_millis() + 5000;
                 }
             }
             if (_unauth_pending) {
@@ -516,7 +551,7 @@ void PulsyncClass::loop() {
                     uint32_t since = pulsync_heartbeat_time_since_last();
                     const uint32_t stale_ms = 4 * PULSYNC_HEARTBEAT_DEFAULT_MS; /* ~2 min */
                     if (since != UINT32_MAX && since > stale_ms) {
-                        Serial.println("[PULSYNC] Server stopped answering — re-discovering.");
+                        ESP_LOGI(TAG, "[PULSYNC] Server stopped answering — re-discovering.");
                         pulsync_heartbeat_stop();
                         pulsync_transport_stop();
                         _hb_started = false;
@@ -532,12 +567,12 @@ void PulsyncClass::loop() {
 
     /* Factory reset button check (hold 5s to reset) */
     if (_reset_pin >= 0) {
-        if (digitalRead(_reset_pin) == LOW) {
+        if (gpio_get_level((gpio_num_t)(_reset_pin)) == 0) {
             if (_reset_press_start == 0) {
-                _reset_press_start = millis();
-            } else if (millis() - _reset_press_start >= 3000 && !pulsync_portal_is_active()) {
+                _reset_press_start = pulsync_millis();
+            } else if (pulsync_millis() - _reset_press_start >= 3000 && !pulsync_portal_is_active()) {
                 /* Hold 3s → open config portal (keeps NVS) */
-                Serial.println("[PULSYNC] Config button held — opening config portal");
+                ESP_LOGI(TAG, "[PULSYNC] Config button held — opening config portal");
                 pulsync_portal_set_mode(PULSYNC_PORTAL_MODE_CONFIG);
                 /* Refresh the portal's saved-network snapshot before opening. */
                 {
@@ -545,7 +580,7 @@ void PulsyncClass::loop() {
                     int n = pulsync_wifi_store_count();
                     for (int i = 0; i < n; i++) pulsync_wifi_store_get(i, &list[i]);
                     pulsync_portal_set_wifi_list(list, n);
-                    Serial.printf("[PULSYNC] Portal snapshot: %d network(s)\n", n);
+                    ESP_LOGI(TAG, "[PULSYNC] Portal snapshot: %d network(s)", n);
                 }
                 /* Gate the config menu behind the server-issued password when
                  * this device is enrolled. Hand the portal the stored hash +
@@ -556,11 +591,11 @@ void PulsyncClass::loop() {
                     char cfg_hash[72] = {0};
                     pulsync_nvs_get_str(PULSYNC_NVS_KEY_CFG_PW_HASH, cfg_hash, sizeof(cfg_hash));
                     pulsync_portal_set_gate(cfg_hash, enrolled);
-                    Serial.printf("[PULSYNC] Config gate: %s\n",
+                    ESP_LOGI(TAG, "[PULSYNC] Config gate: %s",
                                   (enrolled && cfg_hash[0]) ? "LOCKED (password required)" : "open");
                 }
                 bool _ok = pulsync_portal_start();
-                Serial.printf("[PULSYNC] Portal start %s. Connect to AP '%s'\n",
+                ESP_LOGI(TAG, "[PULSYNC] Portal start %s. Connect to AP '%s'",
                               _ok ? "OK" : "FAILED", pulsync_portal_get_ssid());
                 _reset_press_start = 0;
             }
@@ -595,11 +630,11 @@ void PulsyncClass::_runDiscovery() {
     /* Nothing to do for override or once resolved. */
     if (_disc_state == DISC_OVERRIDE || _disc_state == DISC_RESOLVED) return;
 
-    uint32_t now = millis();
+    uint32_t now = pulsync_millis();
 
     switch (_disc_state) {
         case DISC_TRY_LOCAL: {
-            Serial.println("[DISCOVERY] Trying local (" PULSYNC_LOCAL_SERVER ")...");
+            ESP_LOGI(TAG, "[DISCOVERY] Trying local (" PULSYNC_LOCAL_SERVER ")...");
             _applyServerCandidate(PULSYNC_LOCAL_SERVER);
             pulsync_enroll_init(_pairing_code);  /* reset enroll state for this target */
             _probeAndEnroll();
@@ -615,17 +650,17 @@ void PulsyncClass::_runDiscovery() {
             }
             if (state == PULSYNC_ENROLL_DONE) {
                 pulsync_nvs_set_str(PULSYNC_NVS_KEY_TOKEN_SRV, PULSYNC_LOCAL_SERVER);
-                Serial.println("[DISCOVERY] Local reachable — enrolled.");
+                ESP_LOGI(TAG, "[DISCOVERY] Local reachable — enrolled.");
                 _disc_state = DISC_RESOLVED;
             } else {
-                Serial.println("[DISCOVERY] Local unavailable — trying cloud.");
+                ESP_LOGI(TAG, "[DISCOVERY] Local unavailable — trying cloud.");
                 _disc_state = DISC_TRY_CLOUD;
             }
             break;
         }
 
         case DISC_TRY_CLOUD: {
-            Serial.println("[DISCOVERY] Trying cloud (" PULSYNC_CLOUD_SERVER ")...");
+            ESP_LOGI(TAG, "[DISCOVERY] Trying cloud (" PULSYNC_CLOUD_SERVER ")...");
             _applyServerCandidate(PULSYNC_CLOUD_SERVER);
             pulsync_enroll_init(_pairing_code);
             _probeAndEnroll();
@@ -641,10 +676,10 @@ void PulsyncClass::_runDiscovery() {
             }
             if (state == PULSYNC_ENROLL_DONE) {
                 pulsync_nvs_set_str(PULSYNC_NVS_KEY_TOKEN_SRV, PULSYNC_CLOUD_SERVER);
-                Serial.println("[DISCOVERY] Cloud reachable — enrolled.");
+                ESP_LOGI(TAG, "[DISCOVERY] Cloud reachable — enrolled.");
                 _disc_state = DISC_RESOLVED;
             } else {
-                Serial.println("[DISCOVERY] Cloud unavailable.");
+                ESP_LOGI(TAG, "[DISCOVERY] Cloud unavailable.");
                 _disc_state = DISC_NO_SERVER;
                 _disc_no_server_logged = false;
                 _disc_next_attempt = now + PULSYNC_NO_SERVER_RETRY_MS;
@@ -654,11 +689,11 @@ void PulsyncClass::_runDiscovery() {
 
         case DISC_NO_SERVER: {
             if (!_disc_no_server_logged) {
-                Serial.println("========================================");
-                Serial.println("[PULSYNC] NO SERVER FOUND (tried local + cloud).");
-                Serial.println("[PULSYNC] Device idle — cannot operate without a server.");
-                Serial.printf( "[PULSYNC] Retrying in %d s...\n", PULSYNC_NO_SERVER_RETRY_MS / 1000);
-                Serial.println("========================================");
+                ESP_LOGI(TAG, "========================================");
+                ESP_LOGI(TAG, "[PULSYNC] NO SERVER FOUND (tried local + cloud).");
+                ESP_LOGI(TAG, "[PULSYNC] Device idle — cannot operate without a server.");
+                ESP_LOGI(TAG, "[PULSYNC] Retrying in %d s...", PULSYNC_NO_SERVER_RETRY_MS / 1000);
+                ESP_LOGI(TAG, "========================================");
                 _disc_no_server_logged = true;
             }
             if ((int32_t)(now - _disc_next_attempt) >= 0) {
@@ -940,11 +975,8 @@ bool PulsyncClass::Payload::has(const char *key) {
 
 /* ---------- Remote Config ---------- */
 
-/* Static config callback trampolines */
-static void config_int_trampoline(int32_t value) {
-    /* This is called from C with the index embedded... we need per-key callbacks.
-       We use a simpler approach: register all callbacks and dispatch from _handleHeartbeatResponse */
-}
+/* Typed C trampolines unused today — onConfig stores std::function and
+ * registers defaults via pulsync_config_on_*; dispatch is via heartbeat push. */
 
 void PulsyncClass::onConfig(const char *key, std::function<void(int)> cb, int default_val) {
     if (_config_int_count >= MAX_CONFIG_CBS) return;
@@ -995,7 +1027,7 @@ void PulsyncClass::setHeartbeatInterval(uint32_t interval_ms) {
 
 void PulsyncClass::setResetPin(int pin) {
     _reset_pin = pin;
-    pinMode(pin, INPUT_PULLUP);
+    pulsync_gpio_input_pullup(pin);
 }
 
 bool PulsyncClass::enableAP(const char *ssid, const char *password) {
@@ -1117,7 +1149,7 @@ void PulsyncClass::_handleRx(const char *topic, const char *payload, size_t len)
             /* Built-in reboot. A user on("reboot") handler above runs first
              * (save state, turn outputs off). The library still restarts. */
             if (strcmp(cmd_name, "reboot") == 0 && _reboot_at == 0) {
-                _reboot_at = millis() + 1000;
+                _reboot_at = pulsync_millis() + 1000;
             }
         }
     }
@@ -1136,7 +1168,7 @@ void PulsyncClass::_handleHeartbeatResponse(const pulsync_heartbeat_response_t *
             char cur_mqtt[128] = {0};
             pulsync_transport_get_mqtt_url(cur_mqtt, sizeof(cur_mqtt));
             if (strcmp(new_mqtt, cur_mqtt) != 0) {
-                Serial.printf("[PULSYNC] MQTT endpoint changed: %s → %s\n", cur_mqtt, new_mqtt);
+                ESP_LOGI(TAG, "[PULSYNC] MQTT endpoint changed: %s → %s", cur_mqtt, new_mqtt);
                 if (pulsync_transport_set_mqtt_url(new_mqtt)) {
                     pulsync_nvs_set_str(PULSYNC_NVS_KEY_MQTT_URL, new_mqtt);
                     /* Reconnect to the new broker. */
@@ -1159,7 +1191,7 @@ void PulsyncClass::_handleHeartbeatResponse(const pulsync_heartbeat_response_t *
             pulsync_nvs_get_str(PULSYNC_NVS_KEY_CFG_PW_HASH, cur_hash, sizeof(cur_hash));
             if (strcmp(new_hash, cur_hash) != 0) {
                 pulsync_nvs_set_str(PULSYNC_NVS_KEY_CFG_PW_HASH, new_hash);
-                Serial.println("[PULSYNC] Config-portal password rotated");
+                ESP_LOGI(TAG, "[PULSYNC] Config-portal password rotated");
             }
         }
     }
@@ -1209,7 +1241,7 @@ void PulsyncClass::_handleHeartbeatResponse(const pulsync_heartbeat_response_t *
 void PulsyncClass::_handlePortalCredentials(const char *ssid, const char *password,
                                              const char *server, const char *code,
                                              const char *device_name) {
-    Serial.printf("[PORTAL] SSID='%s' code='%s' name='%s'\n", ssid, code ? code : "", device_name ? device_name : "");
+    ESP_LOGI(TAG, "[PORTAL] SSID='%s' code='%s' name='%s'", ssid, code ? code : "", device_name ? device_name : "");
 
     /* Save WiFi via the credential store (enroll = the first/primary network).
      * Adds to the persisted list (dedupe by SSID) and marks the store seeded so
@@ -1263,13 +1295,13 @@ void PulsyncClass::_handlePortalCredentials(const char *ssid, const char *passwo
 
     /* Reconnect WiFi */
     pulsync_wifi_disconnect();
-    delay(500);
+    pulsync_delay_ms(500);
     pulsync_wifi_start();
 }
 
 void PulsyncClass::_handlePortalServer(const char *server) {
     if (!server || server[0] == '\0') return;
-    Serial.printf("[PORTAL] Server set: '%s'\n", server);
+    ESP_LOGI(TAG, "[PORTAL] Server set: '%s'", server);
     pulsync_nvs_set_str(PULSYNC_NVS_KEY_SERVER, server);
     strncpy(_server, server, sizeof(_server) - 1);
     _server[sizeof(_server) - 1] = '\0';
@@ -1282,7 +1314,7 @@ void PulsyncClass::_handlePortalServer(const char *server) {
 
 void PulsyncClass::_handlePortalRepair(const char *pairing_code) {
     if (!pairing_code || pairing_code[0] == '\0') return;
-    Serial.printf("[PORTAL] Re-pair with code '%s' — clearing registration\n", pairing_code);
+    ESP_LOGI(TAG, "[PORTAL] Re-pair with code '%s' — clearing registration", pairing_code);
 
     /* Tear down the live link first so nothing races the token clear. */
     pulsync_heartbeat_stop();
@@ -1315,7 +1347,7 @@ void PulsyncClass::_handlePortalRepair(const char *pairing_code) {
      * code and receive a fresh token + config password. */
     pulsync_portal_stop();
     pulsync_wifi_disconnect();
-    delay(400);
+    pulsync_delay_ms(400);
     pulsync_wifi_start();
 }
 

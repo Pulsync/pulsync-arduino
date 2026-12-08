@@ -1,0 +1,35 @@
+# Pulsync — ESP-IDF component (also builds under Arduino-ESP32 via PlatformIO)
+idf_component_register(
+    SRCS
+        "src/PulsyncClass.cpp"
+        "src/core/pulsync_scheduler.c"
+        "src/core/pulsync_nvs.c"
+        "src/core/pulsync_wifi.c"
+        "src/core/pulsync_wifi_store.c"
+        "src/core/pulsync_transport.c"
+        "src/core/pulsync_enroll.c"
+        "src/core/pulsync_heartbeat.c"
+        "src/core/pulsync_ota.c"
+        "src/core/pulsync_config.c"
+        "src/core/pulsync_portal.c"
+        "src/core/pulsync_version.c"
+    INCLUDE_DIRS
+        "src"
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_client
+        mqtt
+        esp_https_ota
+        app_update
+        esp_timer
+        esp_http_server
+        mbedtls
+        mdns
+        freertos
+        esp_driver_gpio
+        esp_system
+        log
+)

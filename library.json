@@ -1,6 +1,6 @@
 {
   "name": "Pulsync",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Non-blocking task scheduler + real-time cloud sync for ESP32",
   "keywords": ["esp32", "iot", "scheduler", "cloud", "ota", "non-blocking", "setInterval", "setTimeout", "mqtt"],
   "repository": {
@@ -19,6 +19,15 @@
   "platforms": ["espressif32"],
   "headers": "Pulsync.h",
   "export": {
-    "include": ["src", "examples", "partitions", "*.md", "*.properties", "LICENSE"]
+    "include": [
+      "src",
+      "examples",
+      "partitions",
+      "CMakeLists.txt",
+      "idf_component.yml",
+      "*.md",
+      "*.properties",
+      "LICENSE"
+    ]
   }
 }

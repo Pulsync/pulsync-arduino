@@ -2,19 +2,16 @@
  * Pulsync — Non-blocking task scheduler + real-time cloud sync for ESP32
  *
  * Main include file. Include only this header in your sketch/project.
+ * IDF-native (no Arduino.h). Works on native ESP-IDF and Arduino-ESP32.
  *
- * Usage:
+ * Usage (Arduino setup/loop or IDF app_main / FreeRTOS task):
  *   #include <Pulsync.h>
  *
- *   void setup() {
- *     Pulsync.setWiFi("SSID", "password");
- *     Pulsync.begin("PUL-XXXXXX");
- *     Pulsync.setInterval([]() { ... }, 5000);
- *   }
- *
- *   void loop() {
- *     Pulsync.loop();
- *   }
+ *   Pulsync.setWiFi("SSID", "password");
+ *   Pulsync.begin("PUL-XXXXXX");
+ *   Pulsync.setInterval([]() { ... }, 5000);
+ *   // every iteration / task tick:
+ *   Pulsync.loop();
  *
  * https://github.com/pulsync/pulsync-arduino
  * License: MIT
@@ -22,7 +19,6 @@
 
 #pragma once
 
-#include <Arduino.h>
 #include <functional>
 #include <cstdint>
 
@@ -119,7 +115,7 @@ public:
     bool begin(const char *pairing_code = nullptr);
 
     /**
-     * Main loop — call from Arduino loop().
+     * Main loop — call every iteration (Arduino loop() or a FreeRTOS task).
      * Processes scheduler callbacks. Never blocks.
      */
     void loop();

@@ -25,7 +25,6 @@
 #include "esp_system.h"
 #include "esp_tls.h"
 #include "mbedtls/md.h"
-#include "mbedtls/sha256.h"
 
 /* ---------- Server-to-device OTA authentication ---------- */
 /* The device authenticates the SERVER's OTA offer using a key derived from its
@@ -326,9 +325,18 @@ static bool ota_verify_offer(const char *version, const char *url,
 static bool ota_partition_sha256_hex(const esp_partition_t *part, size_t img_len,
                                      char out_hex[65]) {
     if (!part || img_len == 0) return false;
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);  /* 0 = SHA-256 (not SHA-224) */
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info) return false;
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    if (mbedtls_md_setup(&ctx, info, 0) != 0) {
+        mbedtls_md_free(&ctx);
+        return false;
+    }
+    if (mbedtls_md_starts(&ctx) != 0) {
+        mbedtls_md_free(&ctx);
+        return false;
+    }
 
     uint8_t buf[512];
     size_t off = 0;
@@ -337,12 +345,12 @@ static bool ota_partition_sha256_hex(const esp_partition_t *part, size_t img_len
         size_t chunk = img_len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (esp_partition_read(part, off, buf, chunk) != ESP_OK) { ok = false; break; }
-        mbedtls_sha256_update(&ctx, buf, chunk);
+        if (mbedtls_md_update(&ctx, buf, chunk) != 0) { ok = false; break; }
         off += chunk;
     }
     uint8_t digest[32];
-    if (ok) mbedtls_sha256_finish(&ctx, digest);
-    mbedtls_sha256_free(&ctx);
+    if (ok && mbedtls_md_finish(&ctx, digest) != 0) ok = false;
+    mbedtls_md_free(&ctx);
     if (!ok) return false;
 
     static const char hexd[] = "0123456789abcdef";

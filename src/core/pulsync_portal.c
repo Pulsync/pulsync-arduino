@@ -22,7 +22,7 @@
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "lwip/sockets.h"
-#include "mbedtls/sha256.h"
+#include "mbedtls/md.h"
 
 static const char *TAG = "pulsync_portal";
 
@@ -378,12 +378,15 @@ static void url_decode(const char *src, char *dst, size_t dst_maxlen) {
 /* ---------- Password gate helpers ---------- */
 
 /** Compute SHA-256 of `in` and write it as lowercase hex (64 chars + null).
- *  Uses the one-shot mbedtls_sha256(), which has a stable signature across
- *  mbedtls 2.28 (ESP-IDF 4.x) and 3.x (ESP-IDF 5.x / Arduino-ESP32 3.x).
- *  Last arg 0 = SHA-256 (not SHA-224). */
+ *  Uses mbedtls_md (SHA-256) — works on mbedtls 2.x/3.x and 4.x (IDF 6),
+ *  where mbedtls/sha256.h is no longer a public header. */
 static void sha256_hex(const char *in, size_t in_len, char out_hex[65]) {
     uint8_t digest[32];
-    mbedtls_sha256((const unsigned char *)in, in_len, digest, 0);
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info || mbedtls_md(info, (const unsigned char *)in, in_len, digest) != 0) {
+        out_hex[0] = '\0';
+        return;
+    }
     static const char *hexd = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2]     = hexd[(digest[i] >> 4) & 0xF];

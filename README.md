@@ -33,13 +33,16 @@ void loop() {
 
 ## Installation
 
-**PlatformIO:**
+**PlatformIO (Arduino):**
 ```ini
 lib_deps = https://github.com/pulsync/pulsync-arduino.git
 ```
 
 **Arduino IDE:**
 Download ZIP from [Releases](https://github.com/pulsync/pulsync-arduino/releases) and add via Library Manager.
+
+**Native ESP-IDF:**
+Add this repo as a component (`CMakeLists.txt` + `idf_component.yml` at the root). Managed deps: `espressif/mqtt`, `espressif/mdns`. See [`examples/idf_basic`](examples/idf_basic) for a minimal `app_main` using the same high-level API (including SoftAP + HTTP on port 8080).
 
 ## Pointing at Your Server
 
@@ -179,8 +182,8 @@ top later without a device-side change.
 
 ## Platform Support
 
-- ESP-IDF (native)
-- Arduino framework (via PlatformIO)
+- **ESP-IDF (native)** — primary target; high-level `Pulsync` API + C core
+- **Arduino-ESP32** — same sources (Arduino hosts IDF); PlatformIO or Arduino IDE
 
 ## Documentation
 

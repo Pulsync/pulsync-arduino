@@ -1,0 +1,13 @@
+description: Non-blocking task scheduler + real-time cloud sync for ESP32 (IDF-native)
+url: https://github.com/Pulsync/pulsync-arduino
+license: MIT
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c3
+  - esp32c6
+dependencies:
+  # Moved out of ESP-IDF core in recent IDF releases
+  espressif/mqtt: "^1.0.0"
+  espressif/mdns: "^1.8.0"

@@ -1,0 +1,4 @@
+## Same managed deps as the library root (wrapper component for this example).
+dependencies:
+  espressif/mqtt: "^1.0.0"
+  espressif/mdns: "^1.8.0"
